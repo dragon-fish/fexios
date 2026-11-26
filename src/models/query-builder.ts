@@ -2,110 +2,65 @@ import { clone } from '../utils/clone.js'
 import { isPlainObject } from '../utils/isPlainObject.js'
 
 /**
- * Static utility class for building URL search parameters
+ * Static utility namespace for building, parsing, and merging URL search parameters.
  *
  * @example
  * { foo: 'bar', baz: ['qux', 'quux'] } // ?foo=bar&baz=qux&baz=quux
- * @example
  * { 'foo[]': 'bar', 'baz[]': ['qux', 'quux'] } // ?foo[]=bar&baz[]=qux&baz[]=quux
  */
 export namespace FexiosQueryBuilder {
   /**
-   * Transform a plain object into a URL search params string.
-   *
-   * @example
-   * ```
-   * makeSearchParams({ str: '123' }) // str=123
-   * makeSearchParams({ num: 123 }) // num=123
-   * makeSearchParams({ bool: true }) // bool=true
-   * makeSearchParams({ arr: [1, 2, 3] }) // arr=1&arr=2&arr=3
-   * makeSearchParams({ plainObj: { a: 1, b: 2 } }) // plainObj[a]=1&plainObj[b]=2
-   * makeSearchParams({ deepObj: { a: { b: { c: 3 } } } }) // deepObj[a][b][c]=3
-   * makeSearchParams({ obj: <object> }) // obj=<object>.toString() (if object is not a primitive type)
-   * makeSearchParams({ empty: '' }) // empty=
-   * makeSearchParams({ null: null, undefined: undefined }) // (ignored)
-   * ```
+   * Transform a plain object into a `URLSearchParams` instance.
+   * Nested plain objects use bracket notation (`a[b]=1`); arrays append repeated keys;
+   * `null` and `undefined` values are ignored.
    */
   export const makeSearchParams = (
     params?: Record<string, any> | URLSearchParams
   ): URLSearchParams => {
-    if (!params) {
-      return new URLSearchParams()
-    }
-    if (params instanceof URLSearchParams) {
-      return params
-    }
-    if (typeof params !== 'object' || params?.constructor !== Object) {
+    if (!params) return new URLSearchParams()
+    if (params instanceof URLSearchParams) return params
+    if (!isPlainObject(params)) {
       throw new TypeError('only plain object is supported')
     }
 
     const sp = new URLSearchParams()
-
     const appendValue = (k: string, v: unknown) => {
-      if (v === void 0 || v === null) return
-      sp.append(k, v as any as string)
+      if (v != null) sp.append(k, String(v))
     }
-
     const setValue = (k: string, v: unknown) => {
-      if (v === void 0 || v === null) return
-      sp.set(k, v as any as string)
+      if (v != null) sp.set(k, String(v))
     }
 
-    const handleNested = (prefix: string, val: any) => {
-      if (val === void 0 || val === null) return
+    const handleNested = (prefix: string, val: unknown) => {
+      if (val == null) return
 
-      // Arrays: append multiple entries with the same key
       if (Array.isArray(val)) {
-        for (const item of val) appendValue(prefix, item?.toString())
+        for (const item of val) appendValue(prefix, item)
         return
       }
 
-      // Plain objects: walk entries and build bracketed keys
-      if (typeof val === 'object' && val.constructor === Object) {
+      if (isPlainObject(val)) {
         for (const [k, v] of Object.entries(val)) {
-          if (v === void 0 || v === null) continue
+          if (v == null) continue
+          const isBracket = k.endsWith('[]')
+          const nextPrefix = isBracket
+            ? `${prefix}[${k.slice(0, -2)}][]`
+            : `${prefix}[${k}]`
 
-          const isBracketArrayKey = k.endsWith('[]')
-          const cleanKey = isBracketArrayKey ? k.slice(0, -2) : k
-          const nextPrefix = `${prefix}[${cleanKey}]`
-
-          if (isBracketArrayKey) {
-            // e.g. obj: { 'tags[]': ['a','b'] } => obj[tags][]=a&obj[tags][]=b
-            const arrayKey = `${nextPrefix}[]`
-            if (Array.isArray(v)) {
-              for (const item of v) appendValue(arrayKey, item?.toString())
-            } else if (
-              typeof v === 'object' &&
-              v !== null &&
-              v.constructor === Object
-            ) {
-              // Rare case: nested object under [] – flatten recursively but keep [] at the end
-              // This will produce keys like obj[tags][][sub]=x
-              handleNested(`${nextPrefix}[]`, v)
-            } else {
-              appendValue(arrayKey, (v as any)?.toString())
-            }
+          if (Array.isArray(v)) {
+            for (const item of v) appendValue(nextPrefix, item)
+          } else if (isPlainObject(v)) {
+            handleNested(nextPrefix, v)
+          } else if (isBracket) {
+            appendValue(nextPrefix, v)
           } else {
-            if (Array.isArray(v)) {
-              // e.g. obj: { arr: [1,2] } => obj[arr]=1&obj[arr]=2
-              for (const item of v) appendValue(nextPrefix, item?.toString())
-            } else if (
-              typeof v === 'object' &&
-              v !== null &&
-              v.constructor === Object
-            ) {
-              // deeper nesting
-              handleNested(nextPrefix, v)
-            } else {
-              setValue(nextPrefix, (v as any)?.toString())
-            }
+            setValue(nextPrefix, v)
           }
         }
         return
       }
 
-      // Primitives and other objects (e.g., Date)
-      setValue(prefix, val?.toString())
+      setValue(prefix, val)
     }
 
     for (const [key, value] of Object.entries(params)) {
@@ -115,27 +70,19 @@ export namespace FexiosQueryBuilder {
     return sp
   }
 
-  /**
-   * Build query string from a record object with proper array handling
-   * @param query - The query object containing key-value pairs
-   * @returns URL-encoded query string
-   */
+  /** Build a URL-encoded query string from a plain object. */
   export const makeQueryString = (query: Record<string, any>): string => {
     return makeSearchParams(query).toString()
   }
 
   /**
-   * Create a URL object with the given parameters.
-   *
-   * @example
-   * ```
-   * makeURL('https://example.com?existing=1', { foo: 'bar' }, 'baz') // https://example.com?existing=1&foo=bar#baz
+   * Create a `URL` with `params` merged onto existing search parameters.
    */
   export const makeURL = (
     url: string | URL,
     params?: Record<string, any>,
     hash?: string,
-    /** for SSR compatibility */
+    /** Fallback base URL for SSR / non-browser environments */
     base?: string | URL
   ): URL => {
     const fallbackBase =
@@ -146,11 +93,12 @@ export namespace FexiosQueryBuilder {
         ? new URL(url, base ?? fallbackBase)
         : new URL(url)
 
-    const existingParams = toQueryRecord(u.searchParams)
-    const mergedRecord = mergeQueries(existingParams, params || {})
-    const mergedParams = makeSearchParams(mergedRecord)
-    u.search = mergedParams.toString()
-    if (typeof hash !== 'undefined') u.hash = hash
+    const mergedRecord = mergeQueries(
+      toQueryRecord(u.searchParams),
+      params || {}
+    )
+    u.search = makeSearchParams(mergedRecord).toString()
+    if (hash !== undefined) u.hash = hash
     return u
   }
 
@@ -159,39 +107,36 @@ export namespace FexiosQueryBuilder {
   function parseKey(key: string): { path: string[]; forceArray: boolean } {
     if (!key.includes('[')) return { path: [key], forceArray: false }
 
-    const base = key.slice(0, key.indexOf('['))
-    const parts: string[] = [base]
-
+    const parts: string[] = [key.slice(0, key.indexOf('['))]
     DEEP_KEY_RE.lastIndex = 0
-    let m: RegExpExecArray | null
+    let match: RegExpExecArray | null
     let forceArray = false
     let lastWasEmpty = false
 
-    while ((m = DEEP_KEY_RE.exec(key))) {
-      if (m[1] === '') {
+    while ((match = DEEP_KEY_RE.exec(key))) {
+      if (match[1] === '') {
         forceArray = true
         lastWasEmpty = true
       } else {
-        parts.push(m[1])
+        parts.push(match[1])
         lastWasEmpty = false
       }
     }
 
     if (forceArray && lastWasEmpty) {
-      parts[parts.length - 1] = parts[parts.length - 1] + '[]'
+      parts[parts.length - 1] += '[]'
     }
 
     return { path: parts, forceArray }
   }
 
   function setDeep(
-    obj: any,
+    obj: Record<string, any>,
     path: string[],
     value: string,
     forceArray: boolean
   ) {
     let cur = obj
-    // Iterate until the second to last element
     for (let i = 0; i < path.length - 1; i++) {
       const k = path[i]
       if (
@@ -204,41 +149,20 @@ export namespace FexiosQueryBuilder {
       cur = cur[k]
     }
 
-    // Handle the last element
     const k = path[path.length - 1]
     if (cur[k] === undefined) {
       cur[k] = forceArray ? [value] : value
     } else if (Array.isArray(cur[k])) {
       cur[k].push(value)
     } else {
-      // Current is a single value, convert to array
       cur[k] = [cur[k], value]
     }
   }
 
   /**
-   * Convert URLSearchParams back to a plain object
-   *
-   * @note numbers/booleans or special objects (e.g. Date) are not restored, all values are strings
-   *
-   * @example
-   * ```
-   * // Basic key-value pairs
-   * toQueryRecord(new URLSearchParams('foo=bar&baz=qux&number=123&bool=true'))
-   * // -> { foo: 'bar', baz: 'qux', number: '123', bool: 'true' }
-   *
-   * // Repeated keys are converted to arrays
-   * toQueryRecord(new URLSearchParams('foo=bar&foo=baz&single=value'))
-   * // -> { foo: ['bar', 'baz'], single: 'value' }
-   *
-   * // Nested objects are reconstructed
-   * toQueryRecord(new URLSearchParams('obj[foo]=bar&obj[baz]=qux&deep[dark][fantasy]=yes'))
-   * // -> { obj: { foo: 'bar', baz: 'qux' }, deep: { dark: { fantasy: 'yes' } } }
-   *
-   * // Key with [] suffix always treated as array
-   * toQueryRecord(new URLSearchParams('arr[]=only-one-value'))
-   * // -> { 'arr[]': ['only-one-value'] }
-   * ```
+   * Convert URLSearchParams / query string / FormData / Map back to a plain object.
+   * All leaf values are strings; repeated keys and `[]` suffixes become arrays;
+   * bracketed keys (`a[b]=1`) reconstruct nested objects.
    */
   export const toQueryRecord = <T = Record<string, unknown>>(
     input:
@@ -248,13 +172,10 @@ export namespace FexiosQueryBuilder {
       | Map<string, any>
       | ReadonlyMap<string, any>
   ): T => {
-    if (typeof input === 'string') {
-      input = fromString(input)
-    }
+    const source = typeof input === 'string' ? fromString(input) : input
+    const output: Record<string, any> = {}
 
-    const output: any = {}
-
-    for (const [rawKey, val] of input.entries()) {
+    for (const [rawKey, val] of source.entries()) {
       const { path, forceArray } = parseKey(String(rawKey))
       setDeep(output, path, val?.toString(), forceArray)
     }
@@ -262,44 +183,25 @@ export namespace FexiosQueryBuilder {
     return output as T
   }
 
-  /**
-   * Convert a string to a URLSearchParams object.
-   * @param s - The string to convert.
-   * @returns The URLSearchParams object.
-   * @example
-   * ```
-   * fromString('?a=1&b=2') // URLSearchParams { 'a' => '1', 'b' => '2' }
-   * fromString('a=1&b=2') // URLSearchParams { 'a' => '1', 'b' => '2' }
-   * fromString('https://x.com/path?a=1#hash') // URLSearchParams { 'a' => '1' }
-   * ```
-   */
+  /** Parse a query string or full URL into a `URLSearchParams` instance. */
   export const fromString = (s: string): URLSearchParams => {
     const t = s.trim()
     if (!t) return new URLSearchParams()
     if (t.startsWith('?')) return new URLSearchParams(t.slice(1))
-    // full URL like https://x.com/path?a=1#hash
+
     const qIndex = t.indexOf('?')
     if (qIndex >= 0) {
       const hashIndex = t.indexOf('#', qIndex + 1)
-      const query = t.slice(qIndex + 1, hashIndex >= 0 ? hashIndex : undefined)
-      return new URLSearchParams(query)
+      return new URLSearchParams(
+        t.slice(qIndex + 1, hashIndex >= 0 ? hashIndex : undefined)
+      )
     }
     return new URLSearchParams(t)
   }
 
   /**
-   * Merge multiple query representations into a single plain object.
-   *
-   * @note income `undefined` meaning no change, `null` meaning remove the key.
-   *
-   * @example
-   * ```
-   * mergeQueries({ a: '1' }, { b: '2' }, { c: '3' }) // { a: '1', b: '2', c: '3' }
-   * mergeQueries({ a: '1', b: '2' }, { b: '3', c: '4' }) // { a: '1', b: '3', c: '4' }
-   * mergeQueries({ a: '1', b: '2' }, null, { c: '3' }) // { a: '1', b: '2', c: '3' }
-   * mergeQueries({ a: '1', b: '2' }, { b: null }, { c: '3' }) // { a: '1', c: '3' }
-   * mergeQueries(new URLSearchParams('a=1&b=2'), { b: '3', c: '4' }) // { a: '1', b: '3', c: '4' }
-   * mergeQueries({ a: '1' }, new URLSearchParams('b=2&c=3')) // { a: '1', b: '2', c: '3' }
+   * Merge multiple query representations left-to-right into a plain object.
+   * `undefined` leaves a key unchanged; `null` deletes the key.
    */
   export const mergeQueries = <T = any>(
     ...incomes: Array<
@@ -314,30 +216,25 @@ export namespace FexiosQueryBuilder {
     >
   ): T => {
     const output: Record<string, any> = {}
-
     for (const input of incomes) {
-      if (input == null) continue
-      mergeOne(output, toPlain(input))
+      if (input != null) mergeOne(output, toPlain(input))
     }
-
     return output as T
   }
 
-  // internal utils
   function toPlain(src: any): Record<string, any> {
     if (!src) return {}
     if (
       src instanceof URLSearchParams ||
       src instanceof FormData ||
-      src instanceof Map
-    )
+      src instanceof Map ||
+      typeof src === 'string'
+    ) {
       return toQueryRecord(src)
-    if (typeof src === 'string') return toQueryRecord(fromString(src))
+    }
     if (isPlainObject(src)) return src
     throw new TypeError(
-      `unsupported type transformation, got: ${Object.prototype.toString.call(
-        src
-      )}`
+      `unsupported type transformation, got: ${Object.prototype.toString.call(src)}`
     )
   }
 

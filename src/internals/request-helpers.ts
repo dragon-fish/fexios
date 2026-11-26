@@ -1,21 +1,30 @@
-import type { FexiosConfigs, FexiosContext } from '../types.js'
-import { FexiosQueryBuilder } from '../models/query-builder.js'
+import type { FexiosConfigs, FexiosContext, FexiosMethods } from '../types.js'
+import { FexiosError, FexiosErrorCodes } from '../models/errors.js'
 import { FexiosHeaderBuilder } from '../models/header-builder.js'
+import { FexiosQueryBuilder } from '../models/query-builder.js'
+import { deepMerge } from '../utils/deep-merge.js'
 import { isPlainObject } from '../utils/isPlainObject.js'
 
+/** Resolve the effective absolute base URL for a request. */
+function resolveBaseURL(
+  ctxBaseURL: string | URL | undefined,
+  defaultBaseURL: string | URL
+): URL {
+  const fallback = globalThis.location?.href || 'http://localhost'
+  return new URL(ctxBaseURL || defaultBaseURL || fallback, fallback)
+}
+
 /**
- * Recursively restore null values from source into target.
- * Used to ensure null values in ctx.query can delete params later.
+ * Recursively restore `null` deletion markers from `source` into `target`
+ * so `ctx.query` can explicitly remove search params inherited from the URL.
  */
-export function restoreNulls(target: any, source: any): void {
+function restoreNulls(target: Record<string, any>, source: unknown): void {
   if (!source || typeof source !== 'object') return
   for (const [k, v] of Object.entries(source)) {
     if (v === null) {
       target[k] = null
     } else if (isPlainObject(v)) {
-      if (!target[k] || typeof target[k] !== 'object') {
-        target[k] = {}
-      }
+      if (!target[k] || typeof target[k] !== 'object') target[k] = {}
       restoreNulls(target[k], v)
     }
   }
@@ -23,66 +32,64 @@ export function restoreNulls(target: any, source: any): void {
 
 /**
  * Apply default configs to request context: resolve URL against baseURL,
- * merge base search params, merge query params.
+ * merge base search params into URL, and merge default + request query params.
  */
 export function applyDefaults(requestCtx: any, baseConfigs: FexiosConfigs): any {
-  const c = requestCtx as any
+  const baseObj = resolveBaseURL(requestCtx.baseURL, baseConfigs.baseURL)
 
-  const fallback = globalThis.location?.href || 'http://localhost'
-
-  // 1. Resolve Base URL
-  // Priority: ctx.baseURL > defaults.baseURL > fallback
-  const effectiveBase = c.baseURL || baseConfigs.baseURL || fallback
-
-  const baseObj = new URL(effectiveBase, fallback)
-
-  // 2. Resolve Full URL & Merge Base Search Params
-  // new URL(path, base) will drop base's search params, so we need to merge them manually
-  const reqURL = new URL(c.url.toString(), baseObj)
-
-  const baseSearchParams = FexiosQueryBuilder.toQueryRecord(
-    baseObj.searchParams
-  )
-  const reqSearchParams = FexiosQueryBuilder.toQueryRecord(
-    reqURL.searchParams
-  )
-
-  // Priority: ctx.url (reqSearchParams) > base (baseSearchParams)
+  // new URL(path, base) drops baseObj's search params, so merge them explicitly
+  // Priority: request URL search params > baseURL search params
+  const reqURL = new URL(requestCtx.url.toString(), baseObj)
   const mergedSearchParams = FexiosQueryBuilder.mergeQueries(
-    baseSearchParams,
-    reqSearchParams
+    FexiosQueryBuilder.toQueryRecord(baseObj.searchParams),
+    FexiosQueryBuilder.toQueryRecord(reqURL.searchParams)
   )
-
-  // Write back merged search params
   reqURL.search =
     FexiosQueryBuilder.makeSearchParams(mergedSearchParams).toString()
+  requestCtx.url = reqURL.toString()
 
-  // Update ctx.url to full URL
-  // We keep ctx.baseURL for potential later usage (e.g. if hook changes url to relative)
-  c.url = reqURL.toString()
-  // delete c.baseURL
-
-  // 3. Merge ctx.query
-  // Priority: ctx.query > defaults.query
-  // Note: ctx.query is NOT merged with ctx.url search params here
+  // Priority: request query > baseConfigs.query (URL search params stay separate until buildFinalURL)
   const mergedQuery = FexiosQueryBuilder.mergeQueries(
     baseConfigs.query,
-    c.query
+    requestCtx.query
   )
+  if (requestCtx.query) restoreNulls(mergedQuery, requestCtx.query)
+  requestCtx.query = mergedQuery
 
-  // Restore null values from ctx.query to ensure they can delete params from URL later
-  if (c.query) {
-    restoreNulls(mergedQuery, c.query)
-  }
-
-  ;(c as any).query = mergedQuery
-
-  return c
+  return requestCtx
 }
 
 /**
- * Resolve the request body and determine auto Content-Type header patches.
- * Returns { body, headerAutoPatch }.
+ * Merge runtime & request defaults after `beforeInit`, then reject bodies on
+ * HTTP methods that disallow them.
+ */
+export function prepareRequest(
+  ctx: FexiosContext,
+  baseConfigs: FexiosConfigs,
+  methodsWithoutBody: readonly FexiosMethods[]
+): void {
+  if ('customEnv' in baseConfigs) {
+    ctx.runtime.customEnv = deepMerge(
+      {},
+      (baseConfigs as FexiosConfigs & { customEnv?: unknown }).customEnv,
+      ctx.runtime.customEnv
+    )
+  }
+
+  ctx.request = applyDefaults(ctx.request, baseConfigs)
+
+  const method = ctx.request.method?.toLocaleLowerCase?.() as FexiosMethods
+  if (methodsWithoutBody.includes(method) && ctx.request.body) {
+    throw new FexiosError(
+      FexiosErrorCodes.BODY_NOT_ALLOWED,
+      `Request method "${ctx.request.method}" does not allow body`
+    )
+  }
+}
+
+/**
+ * Serialize plain object bodies to JSON and determine automatic Content-Type
+ * header patches when the caller did not specify one.
  */
 export function transformBody(
   req: any,
@@ -94,14 +101,14 @@ export function transformBody(
   let body: string | FormData | URLSearchParams | Blob | undefined
   const headerAutoPatch: Record<string, unknown> = {}
 
-  if (typeof req.body !== 'undefined' && req.body !== null) {
+  if (req.body !== undefined && req.body !== null) {
     if (
       req.body instanceof Blob ||
       req.body instanceof FormData ||
       req.body instanceof URLSearchParams
     ) {
       body = req.body
-    } else if (typeof req.body === 'object' && req.body !== null) {
+    } else if (typeof req.body === 'object') {
       body = JSON.stringify(req.body)
       req.headers = mergeHeadersFn(req.headers, {
         'Content-Type': 'application/json',
@@ -111,17 +118,16 @@ export function transformBody(
     }
   }
 
-  // if user didn't explicitly give content-type, auto patch it based on body
-  const optionsHeaders = FexiosHeaderBuilder.makeHeaders(req.headers || {})
-  if (!optionsHeaders.get('content-type') && body) {
+  // Only auto-patch Content-Type when user didn't provide one
+  const hasContentType = FexiosHeaderBuilder.makeHeaders(req.headers || {}).get(
+    'content-type'
+  )
+  if (!hasContentType && body) {
     if (body instanceof FormData || body instanceof URLSearchParams) {
-      // let browser set boundary automatically
+      // Let the runtime set the multipart boundary / form Content-Type automatically
       headerAutoPatch['content-type'] = null
-    } else if (typeof body === 'string' && typeof req.body === 'object') {
-      headerAutoPatch['content-type'] = 'application/json'
     } else if (body instanceof Blob) {
-      headerAutoPatch['content-type'] =
-        body.type || 'application/octet-stream'
+      headerAutoPatch['content-type'] = body.type || 'application/octet-stream'
     }
   }
 
@@ -129,25 +135,61 @@ export function transformBody(
 }
 
 /**
- * Build the final URL string from ctx.request after all hooks have run.
- * Resolves baseURL, merges query params into URL search params.
+ * Build the final URL string from `ctx.request` after all request hooks have run,
+ * merging `ctx.request.query` on top of URL search params while preserving hash.
  */
 export function buildFinalURL(
   ctx: FexiosContext,
   baseConfigs: FexiosConfigs
 ): string {
-  const fallback = globalThis.location?.href || 'http://localhost'
-  // Resolve base URL to absolute
-  const baseForRequest = new URL(
-    (ctx.request as any).baseURL || baseConfigs.baseURL || fallback,
-    fallback
-  )
-  const urlObjForRequest = new URL((ctx.request as any).url, baseForRequest)
-
-  // Merge ctx.query into URL searchParams (ctx.query takes priority)
+  const baseObj = resolveBaseURL(ctx.request.baseURL, baseConfigs.baseURL)
+  const urlObj = new URL(ctx.request.url, baseObj)
   return FexiosQueryBuilder.makeURL(
-    urlObjForRequest,
-    (ctx.request as any).query,
-    urlObjForRequest.hash // preserve hash
+    urlObj,
+    ctx.request.query,
+    urlObj.hash
   ).toString()
+}
+
+/** Construct the Fetch API `Request` for the current context. */
+export function buildRawRequest(
+  ctx: FexiosContext,
+  finalURL: string,
+  baseConfigs: FexiosConfigs,
+  headerAutoPatch: Record<string, unknown>,
+  signal?: AbortSignal
+): Request {
+  const req = ctx.request
+  return new Request(finalURL, {
+    method: req.method || 'GET',
+    credentials: req.credentials,
+    cache: req.cache,
+    mode: req.mode,
+    headers: FexiosHeaderBuilder.mergeHeaders(
+      baseConfigs.headers,
+      req.headers || {},
+      headerAutoPatch
+    ),
+    body: req.body as BodyInit | null | undefined,
+    signal,
+  })
+}
+
+/** Reject legacy WebSocket / SSE core options with a helpful plugin migration error. */
+export function assertHttpRequest(ctx: FexiosContext): void {
+  const responseType = ctx.request.responseType as string | undefined
+  if (ctx.request.url.startsWith('ws') || responseType === 'ws') {
+    throw new FexiosError(
+      FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
+      `WebSocket support has been moved to plugins. Use "fexios/plugins" and call fx.ws() instead.`,
+      ctx
+    )
+  }
+  if (responseType === 'stream') {
+    throw new FexiosError(
+      FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
+      `SSE support has been moved to plugins. Use "fexios/plugins" and call fx.sse() instead.`,
+      ctx
+    )
+  }
 }

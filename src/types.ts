@@ -99,7 +99,7 @@ export interface FexiosRequestOptions extends Omit<FexiosConfigs, 'headers'> {
   /**
    * Request body
    */
-  body?: Record<string, any> | string | FormData | URLSearchParams
+  body?: Record<string, any> | string | FormData | URLSearchParams | Blob
   /**
    * Custom environment variables, can be any value.
    * Useful for passing data between hooks.

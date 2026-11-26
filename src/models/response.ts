@@ -1,13 +1,27 @@
-import type {
-  FexiosConfigs,
-  IFexiosResponse as IFexiosResponse,
-} from '../types.js'
+import type { FexiosConfigs, IFexiosResponse } from '../types.js'
 import { FexiosError, FexiosErrorCodes, FexiosResponseError } from './errors.js'
+
+const PROXIED_RESPONSE_KEYS = [
+  'ok',
+  'status',
+  'statusText',
+  'headers',
+  'url',
+  'redirected',
+] as const
+
+const BINARY_CONTENT_TYPES = [
+  'application/octet-stream',
+  'application/zip',
+  'application/x-tar',
+  'application/x-7z-compressed',
+  'application/x-gzip',
+]
 
 /**
  * Fexios response wrapper class
  * @param data Transformed response body
- * @param responseType Guessed response type
+ * @param responseType Guessed or requested response type
  */
 export class FexiosResponse<T = unknown> implements IFexiosResponse<T> {
   constructor(
@@ -15,13 +29,11 @@ export class FexiosResponse<T = unknown> implements IFexiosResponse<T> {
     readonly data: T,
     readonly responseType: IFexiosResponse['responseType']
   ) {
-    ;['ok', 'status', 'statusText', 'headers', 'url', 'redirected'].forEach(
-      (key) => {
-        Reflect.defineProperty(this, key, {
-          get: () => (rawResponse as any)[key],
-        })
-      }
-    )
+    for (const key of PROXIED_RESPONSE_KEYS) {
+      Reflect.defineProperty(this, key, {
+        get: () => rawResponse[key],
+      })
+    }
   }
   readonly ok!: boolean
   readonly status!: number
@@ -31,9 +43,9 @@ export class FexiosResponse<T = unknown> implements IFexiosResponse<T> {
   readonly redirected!: boolean
 }
 
-const guessFexiosResponseType = (
+function guessResponseType(
   contentType: string
-): IFexiosResponse['responseType'] => {
+): IFexiosResponse['responseType'] {
   if (!contentType) return undefined
   if (contentType.includes('application/json') || contentType.endsWith('+json'))
     return 'json'
@@ -41,52 +53,28 @@ const guessFexiosResponseType = (
   if (
     contentType.includes('multipart/form-data') ||
     contentType.includes('application/x-www-form-urlencoded')
-  )
+  ) {
     return 'form'
+  }
   if (
-    /^image\//.test(contentType) ||
-    /^video\//.test(contentType) ||
-    /^audio\//.test(contentType) ||
+    /^(image|video|audio)\//.test(contentType) ||
     contentType.includes('application/pdf')
-  )
+  ) {
     return 'blob'
-  if (
-    contentType.includes('application/octet-stream') ||
-    contentType.includes('application/zip') ||
-    contentType.includes('application/x-tar') ||
-    contentType.includes('application/x-7z-compressed') ||
-    contentType.includes('application/x-gzip')
-  )
+  }
+  if (BINARY_CONTENT_TYPES.some((t) => contentType.includes(t))) {
     return 'arrayBuffer'
+  }
   return undefined
 }
 
-/**
- * Resolve response body based on content type and expected type
- * @param expectedType `undefined` means auto-detect based on content-type header. And also try JSON.stringify if it's a string.
- */
-export async function createFexiosResponse<T = any>(
+/** Reject legacy WebSocket / SSE responses with a helpful plugin migration error. */
+function assertHttpResponse(
   rawResponse: Response,
-  expectedType?: FexiosConfigs['responseType'],
-  shouldThrow?: (response: FexiosResponse<any>) => boolean | void,
-  timeout?: number
-): Promise<FexiosResponse<T>> {
-  /**
-   * IMPORTANT:
-   * - We want to expose the original `rawResponse` to user as an unread Response.
-   * - But Fexios still needs to decode body to produce `data`.
-   * So we read from a clone and keep the original response unconsumed.
-   */
-  const decodeResponse = rawResponse.clone()
-  const contentType =
-    rawResponse.headers.get('content-type')?.toLowerCase() ?? ''
-
-  // Check for upgrade headers for websocket / SSE
-  const upgrade = rawResponse.headers.get('upgrade')?.toLowerCase()
-  const connection = rawResponse.headers.get('connection')?.toLowerCase()
-
-  // ws/sse are removed from core (moved to plugins). Still detect legacy usage & guide users.
-  if ((expectedType as any) === 'ws' || (expectedType as any) === 'stream') {
+  expectedType?: FexiosConfigs['responseType']
+): void {
+  const type = expectedType as string | undefined
+  if (type === 'ws' || type === 'stream') {
     throw new FexiosError(
       FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
       `responseType "${String(
@@ -94,71 +82,78 @@ export async function createFexiosResponse<T = any>(
       )}" has been moved to plugins. Use "fexios/plugins" (fx.plugin(pluginWebSocket) / fx.plugin(pluginSSE)) and call fx.ws()/fx.sse() instead.`
     )
   }
+
+  const upgrade = rawResponse.headers.get('upgrade')?.toLowerCase()
+  const connection = rawResponse.headers.get('connection')?.toLowerCase()
   if (upgrade === 'websocket' && connection === 'upgrade') {
     throw new FexiosError(
       FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
       `WebSocket upgrade response detected. WebSocket support has been moved to plugins. Please use "fexios/plugins" and call fx.ws().`
     )
   }
+
+  const contentType =
+    rawResponse.headers.get('content-type')?.toLowerCase() ?? ''
   if (contentType.includes('text/event-stream')) {
     throw new FexiosError(
       FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
       `SSE (text/event-stream) response detected. SSE support has been moved to plugins. Please use "fexios/plugins" and call fx.sse().`
     )
   }
+}
 
-  let resolvedType: IFexiosResponse['responseType'] =
-    expectedType ?? guessFexiosResponseType(contentType) ?? 'text'
-
-  // Note: core no longer auto-detects websocket/sse here.
-
-  let data: any
+/** Decode a cloned Response body into the resolved representation. */
+async function decodeResponseBody(
+  decodeResponse: Response,
+  expectedType: FexiosConfigs['responseType'],
+  initialType: IFexiosResponse['responseType']
+): Promise<{ data: any; responseType: IFexiosResponse['responseType'] }> {
+  let resolvedType = initialType
 
   try {
-    if (resolvedType === 'form') {
-      // Resolve form data by fetch itself (no progress support)
-      data = await decodeResponse.formData()
-    } else if (resolvedType === 'arrayBuffer') {
-      data = await decodeResponse.arrayBuffer()
-    } else if (resolvedType === 'blob') {
-      data = await decodeResponse.blob()
-    } else if (resolvedType === 'json') {
-      const text = await decodeResponse.text()
-      data = text ? JSON.parse(text) : null
-    } else if (resolvedType === 'text') {
-      const text = await decodeResponse.text()
-      if (!expectedType) {
-        const trimmed = text.trim()
-        if (
-          (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-          (trimmed.startsWith('[') && trimmed.endsWith(']'))
-        ) {
-          try {
-            data = JSON.parse(trimmed)
-            resolvedType = 'json'
-          } catch {
-            data = text
-          }
-        } else {
-          data = text
+    switch (resolvedType) {
+      case 'form':
+        return { data: await decodeResponse.formData(), responseType: 'form' }
+      case 'arrayBuffer':
+        return {
+          data: await decodeResponse.arrayBuffer(),
+          responseType: 'arrayBuffer',
         }
-      } else {
-        data = text
+      case 'blob':
+        return { data: await decodeResponse.blob(), responseType: 'blob' }
+      case 'json': {
+        const text = await decodeResponse.text()
+        return { data: text ? JSON.parse(text) : null, responseType: 'json' }
       }
-    } else {
-      // Fallback or unknown type, return Uint8Array as implied by original 'else { data = bytes }'
-      const ab = await decodeResponse.arrayBuffer()
-      data = new Uint8Array(ab)
+      case 'text': {
+        const text = await decodeResponse.text()
+        // Auto-detect JSON payload when responseType was not explicitly pinned
+        if (!expectedType) {
+          const trimmed = text.trim()
+          if (
+            (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+            (trimmed.startsWith('[') && trimmed.endsWith(']'))
+          ) {
+            try {
+              return { data: JSON.parse(trimmed), responseType: 'json' }
+            } catch {
+              // fall through to plain text
+            }
+          }
+        }
+        return { data: text, responseType: 'text' }
+      }
+      default: {
+        const ab = await decodeResponse.arrayBuffer()
+        return { data: new Uint8Array(ab), responseType: resolvedType }
+      }
     }
   } catch (e) {
-    // if parsing fails, try to read as plain text as last resort
     if (!(e instanceof Error)) throw e
+    // Last-resort fallback to plain text if decoding failed
     try {
-      const t = await decodeResponse.text()
-      data = t
-      resolvedType = 'text'
+      return { data: await decodeResponse.text(), responseType: 'text' }
     } catch {
-      // if reading as plain text fails, throw the original error
       throw new FexiosError(
         FexiosErrorCodes.BODY_TRANSFORM_ERROR,
         `Failed to transform response body to ${resolvedType}`,
@@ -167,11 +162,37 @@ export async function createFexiosResponse<T = any>(
       )
     }
   }
+}
+
+/**
+ * Decode a Fetch `Response` into a `FexiosResponse`, keeping `rawResponse` unread
+ * by decoding from a clone, and optionally throwing `FexiosResponseError`.
+ */
+export async function createFexiosResponse<T = any>(
+  rawResponse: Response,
+  expectedType?: FexiosConfigs['responseType'],
+  shouldThrow?: (response: FexiosResponse<any>) => boolean | void,
+  /** @deprecated Timeout is managed by the request cancellation layer. */
+  _timeout?: number
+): Promise<FexiosResponse<T>> {
+  // Decode from a clone so the original rawResponse stays unread for callers
+  const decodeResponse = rawResponse.clone()
+  assertHttpResponse(rawResponse, expectedType)
+
+  const contentType =
+    rawResponse.headers.get('content-type')?.toLowerCase() ?? ''
+  const initialType = expectedType ?? guessResponseType(contentType) ?? 'text'
+
+  const { data, responseType } = await decodeResponseBody(
+    decodeResponse,
+    expectedType,
+    initialType
+  )
 
   const response = new FexiosResponse<T>(
-    rawResponse as any,
+    rawResponse,
     data as T,
-    resolvedType
+    responseType
   )
 
   const decision = shouldThrow?.(response)

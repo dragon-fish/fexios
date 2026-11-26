@@ -1,17 +1,17 @@
 import type {
   FexiosConfigs,
   FexiosContext,
-  FexiosRequestOptions,
   FexiosFinalContext,
-  FexiosMethods,
-  FexiosHookStore,
-  FexiosLifecycleEvents,
   FexiosHook,
+  FexiosHookStore,
   FexiosInterceptor,
   FexiosInterceptors,
-  FexiosRequestShortcut,
   FexiosLifecycleEventMap,
+  FexiosLifecycleEvents,
+  FexiosMethods,
   FexiosPlugin,
+  FexiosRequestOptions,
+  FexiosRequestShortcut,
   FetchLike,
 } from './types.js'
 import {
@@ -21,19 +21,28 @@ import {
   FexiosHeaderBuilder,
   FexiosQueryBuilder,
 } from './models/index.js'
-import { deepMerge, CallableInstance } from './utils/index.js'
-import { createRequestCancellation } from './internals/cancellation.js'
-import { attachLegacyAliases, finalizeContext } from './internals/context.js'
-import { executeHooks } from './internals/hooks.js'
+import { CallableInstance, deepMerge } from './utils/index.js'
+import {
+  createRequestCancellation,
+  type RequestCancellation,
+} from './internals/cancellation.js'
+import { createRequestContext, finalizeContext } from './internals/context.js'
+import {
+  executeHooks,
+  isFinalized,
+  type ExecuteHooksOptions,
+} from './internals/hooks.js'
 import {
   getHookPlugin,
   mergeExtendedHooks,
   setHookPlugin,
 } from './internals/plugins.js'
 import {
-  applyDefaults,
-  transformBody,
+  assertHttpRequest,
   buildFinalURL,
+  buildRawRequest,
+  prepareRequest,
+  transformBody,
 } from './internals/request-helpers.js'
 
 /**
@@ -48,15 +57,20 @@ export class Fexios extends CallableInstance<
   Promise<FexiosFinalContext<any>>
 > {
   static readonly version = import.meta.env.__VERSION__
-  private static readonly FINAL_SYMBOL = Symbol('FEXIOS_FINAL_CONTEXT')
+
   public baseConfigs: FexiosConfigs
-  // for axios compatibility
+  protected hooks: FexiosHookStore[] = []
+  private _plugins = new Map<string, FexiosPlugin>()
+  private _installingPlugins: string[] = []
+
+  // Axios compatibility alias
   get defaults() {
     return this.baseConfigs
   }
   set defaults(configs: FexiosConfigs) {
     this.baseConfigs = configs
   }
+
   static readonly DEFAULT_CONFIGS: FexiosConfigs = {
     baseURL: '',
     timeout: 0,
@@ -69,7 +83,7 @@ export class Fexios extends CallableInstance<
     },
     fetch: globalThis.fetch,
   }
-  protected hooks: FexiosHookStore[] = []
+
   static readonly ALL_METHODS: FexiosMethods[] = [
     'get',
     'post',
@@ -80,6 +94,7 @@ export class Fexios extends CallableInstance<
     'options',
     'trace',
   ]
+
   static readonly METHODS_WITHOUT_BODY: FexiosMethods[] = [
     'get',
     'head',
@@ -90,10 +105,14 @@ export class Fexios extends CallableInstance<
   constructor(baseConfigs: Partial<FexiosConfigs> = {}) {
     super('request')
     this.baseConfigs = deepMerge(Fexios.DEFAULT_CONFIGS, baseConfigs)
-    Fexios.ALL_METHODS.forEach((m) =>
-      this.createMethodShortcut(m.toLowerCase() as Lowercase<FexiosMethods>)
-    )
+    for (const method of Fexios.ALL_METHODS) {
+      this.createMethodShortcut(
+        method.toLowerCase() as Lowercase<FexiosMethods>
+      )
+    }
   }
+
+  // --- Request Lifecycle ---
 
   async request<T = any>(
     url: string | URL,
@@ -109,140 +128,64 @@ export class Fexios extends CallableInstance<
       | (Partial<FexiosRequestOptions> & { url: string | URL }),
     options?: Partial<FexiosRequestOptions>
   ): Promise<FexiosFinalContext<T>> {
-    const thisApp = this
-    let reqInit: Partial<FexiosRequestOptions> = options || {}
-
-    if (typeof urlOrOptions === 'string' || urlOrOptions instanceof URL) {
-      reqInit = { ...(options || {}), url: urlOrOptions }
-    } else if (typeof urlOrOptions === 'object') {
-      reqInit = urlOrOptions as any
-    }
-
-    const {
-      abortController: inputAbortController,
-      customEnv,
-      ...requestOnly
-    } = reqInit as any
-
-    let ctx: FexiosContext = {
-      get app() {
-        return thisApp
-      },
-      request: {
-        ...(requestOnly as any),
-        url: (reqInit.url as any)?.toString?.() ?? String(reqInit.url),
-      } as any,
-      runtime: {
-        abortController: inputAbortController,
-        customEnv,
-      },
-      response: undefined,
-      rawResponse: undefined,
-      // legacy fields are attached via defineProperty
-      url: '',
-      headers: {} as any,
-      query: {} as any,
-    } as any
-    attachLegacyAliases(ctx)
+    let ctx = createRequestContext(this, urlOrOptions, options)
 
     ctx = await this.emit('beforeInit', ctx)
-    if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
+    if (isFinalized<T>(ctx)) return ctx
 
-    // Only apply defaults once after beforeInit
-    // 0) runtime defaults (customEnv)
-    if ('customEnv' in this.baseConfigs) {
-      ctx.runtime.customEnv = deepMerge(
-        {}, // ensure we don't mutate baseConfigs
-        (this.baseConfigs as any).customEnv,
-        ctx.runtime.customEnv
-      )
-    }
+    prepareRequest(ctx, this.baseConfigs, Fexios.METHODS_WITHOUT_BODY)
 
-    // 1) request defaults
-    ctx.request = applyDefaults(ctx.request as any, this.baseConfigs)
-
-    // method/body check
-    if (
-      Fexios.METHODS_WITHOUT_BODY.includes(
-        (ctx.request.method as any)?.toLocaleLowerCase?.() as FexiosMethods
-      ) &&
-      (ctx.request as any).body
-    ) {
-      throw new FexiosError(
-        FexiosErrorCodes.BODY_NOT_ALLOWED,
-        `Request method "${ctx.request.method}" does not allow body`
-      )
-    }
-
-    // beforeRequest
     ctx = await this.emit('beforeRequest', ctx)
-    if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
+    if (isFinalized<T>(ctx)) return ctx
 
-    // resolve body & auto Content-Type
     const { body, headerAutoPatch } = transformBody(
-      ctx.request as any,
+      ctx.request,
       this.mergeHeaders
     )
-    ;(ctx.request as any).body = body
+    ctx.request.body = body
 
-    // afterBodyTransformed
     ctx = await this.emit('afterBodyTransformed', ctx)
-    if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
+    if (isFinalized<T>(ctx)) return ctx
 
-    // build Request
     const cancellation = createRequestCancellation()
-    const finalURLForRequest = buildFinalURL(ctx, this.baseConfigs)
+    const finalURL = buildFinalURL(ctx, this.baseConfigs)
+    const initialRequest = buildRawRequest(
+      ctx,
+      finalURL,
+      this.baseConfigs,
+      headerAutoPatch,
+      cancellation.signal
+    )
+    ctx.request.rawRequest = initialRequest
 
-    const rawRequest = new Request(finalURLForRequest, {
-      method: (ctx.request as any).method || 'GET',
-      credentials: (ctx.request as any).credentials,
-      cache: (ctx.request as any).cache,
-      mode: (ctx.request as any).mode,
-      headers: FexiosHeaderBuilder.mergeHeaders(
-        this.baseConfigs.headers,
-        (ctx.request as any).headers || {},
-        headerAutoPatch
-      ),
-      body: (ctx.request as any).body as any,
-      signal: cancellation.signal,
-    })
-    ctx.request.rawRequest = rawRequest
-
-    // beforeActualFetch
     ctx = await this.emit('beforeActualFetch', ctx)
-    if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
+    if (isFinalized<T>(ctx)) return ctx
 
+    assertHttpRequest(ctx)
+
+    ctx = await this.executeFetch(ctx, initialRequest, cancellation)
+    if (isFinalized<T>(ctx)) return ctx
+
+    finalizeContext(ctx, finalURL)
+    return this.emit('afterResponse', ctx as FexiosFinalContext<T>)
+  }
+
+  private async executeFetch(
+    ctx: FexiosContext,
+    initialRequest: Request,
+    cancellation: RequestCancellation
+  ): Promise<FexiosContext> {
     const timeout = ctx.request.timeout ?? this.baseConfigs.timeout ?? 60 * 1000
-    const shouldThrow =
-      (ctx.request as any).shouldThrow ?? this.baseConfigs.shouldThrow
-
-    // WebSocket / SSE are moved to plugins in the next major version.
-    // Keep a helpful runtime error for legacy usage.
-    if (
-      (ctx.request as any).url.startsWith('ws') ||
-      ((ctx.request as any).responseType as any) === 'ws'
-    ) {
-      throw new FexiosError(
-        FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
-        `WebSocket support has been moved to plugins. Use "fexios/plugins" and call fx.ws() instead.`,
-        ctx
-      )
-    }
-    if (((ctx.request as any).responseType as any) === 'stream') {
-      throw new FexiosError(
-        FexiosErrorCodes.FEATURE_MOVED_TO_PLUGIN,
-        `SSE support has been moved to plugins. Use "fexios/plugins" and call fx.sse() instead.`,
-        ctx
-      )
-    }
+    const shouldThrow = ctx.request.shouldThrow ?? this.baseConfigs.shouldThrow
 
     await cancellation.run(
-      { ctx, initialRequest: rawRequest, timeout },
+      { ctx, initialRequest, timeout },
       async (request, guard) => {
-        const fetch: FetchLike =
+        const fetchFn: FetchLike =
           ctx.request.fetch || this.baseConfigs.fetch || globalThis.fetch
+
         const rawResponse = await guard(
-          fetch(request).catch((error: Error) => {
+          fetchFn(request).catch((error: Error) => {
             throw new FexiosError(
               FexiosErrorCodes.NETWORK_ERROR,
               error.message,
@@ -255,7 +198,7 @@ export class Fexios extends CallableInstance<
         ctx = await guard(
           this.emit('afterRawResponse', ctx, { deferAfterResponse: true })
         )
-        if ((ctx as any)[Fexios.FINAL_SYMBOL] || ctx.response) return
+        if (isFinalized(ctx) || ctx.response) return
 
         const response = await guard(
           createFexiosResponse(
@@ -268,35 +211,26 @@ export class Fexios extends CallableInstance<
         ctx.rawResponse = response.rawResponse
       }
     )
-    if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
 
-    finalizeContext(ctx, finalURLForRequest)
-    return this.emit('afterResponse', ctx) as any
+    return ctx
   }
 
-  mergeQueries = FexiosQueryBuilder.mergeQueries
-  mergeHeaders = FexiosHeaderBuilder.mergeHeaders
+  // --- Hooks & Interceptors ---
 
   async emit<E extends FexiosLifecycleEvents, C = FexiosLifecycleEventMap[E]>(
     event: E,
     ctx: C,
-    opts: {
-      shouldHandleShortCircuitResponse?: boolean
-      deferAfterResponse?: boolean
-    } = {
-      shouldHandleShortCircuitResponse: true,
-    }
+    opts: ExecuteHooksOptions = { shouldHandleShortCircuitResponse: true }
   ): Promise<C> {
-    return executeHooks(
-      this.hooks,
-      this,
+    return executeHooks({
+      hooks: this.hooks,
+      thisArg: this,
       event,
       ctx,
-      Fexios.FINAL_SYMBOL,
-      this.baseConfigs,
-      this.emit.bind(this),
-      opts
-    )
+      baseConfigs: this.baseConfigs,
+      emit: this.emit.bind(this),
+      options: opts,
+    })
   }
 
   on<E extends FexiosLifecycleEvents, C = FexiosLifecycleEventMap[E]>(
@@ -329,13 +263,12 @@ export class Fexios extends CallableInstance<
   ): this
   off(event: '*' | null, action: FexiosHook<any>): this
   off(event: FexiosLifecycleEvents | '*' | null, action: FexiosHook<any>) {
-    if (event === '*' || !event) {
-      this.hooks = this.hooks.filter((hook) => hook.action !== action)
-    } else {
-      this.hooks = this.hooks.filter(
-        (hook) => hook.event !== event || hook.action !== action
-      )
-    }
+    this.hooks =
+      event === '*' || !event
+        ? this.hooks.filter((hook) => hook.action !== action)
+        : this.hooks.filter(
+            (hook) => hook.event !== event || hook.action !== action
+          )
     return this
   }
 
@@ -347,9 +280,7 @@ export class Fexios extends CallableInstance<
         this.hooks
           .filter((hook) => hook.event === event)
           .map((hook) => hook.action),
-      use: (hook, prepend = false) => {
-        return this.on(event, hook, prepend)
-      },
+      use: (hook, prepend = false) => this.on(event, hook, prepend),
       clear: () => {
         this.hooks = this.hooks.filter((hook) => hook.event !== event)
       },
@@ -361,41 +292,13 @@ export class Fexios extends CallableInstance<
     response: this.createInterceptor('afterResponse'),
   }
 
-  private createMethodShortcut<T extends Lowercase<FexiosMethods>>(method: T) {
-    Reflect.defineProperty(this, method, {
-      get: () => {
-        return (
-          url: string | URL,
-          bodyOrQuery?: Record<string, any> | string | URLSearchParams,
-          options?: Partial<FexiosRequestOptions>
-        ) => {
-          if (
-            Fexios.METHODS_WITHOUT_BODY.includes(
-              method.toLocaleLowerCase() as FexiosMethods
-            )
-          ) {
-            options = bodyOrQuery as any
-          } else {
-            options = options || {}
-            options.body = bodyOrQuery
-          }
-          return this.request(url, {
-            ...options,
-            method: method as FexiosMethods,
-          })
-        }
-      },
-    })
-    return this
-  }
+  // --- Instance Creation & Plugins ---
 
   extends(configs: Partial<FexiosConfigs> = {}) {
     let fexios = new Fexios(deepMerge(this.baseConfigs, configs))
-    // Reinstall plugins synchronously on the fresh instance
     for (const plugin of this._plugins.values()) {
       fexios = fexios.plugin(plugin)
     }
-    // Clone non-plugin hooks and preserve relative order with reinstalled plugin hooks
     fexios.hooks = mergeExtendedHooks(
       this.hooks,
       fexios.hooks,
@@ -409,38 +312,38 @@ export class Fexios extends CallableInstance<
     return new Fexios(configs)
   }
 
-  private _plugins = new Map<string, FexiosPlugin>()
-  private _installingPlugins: string[] = []
   plugin(plugin: FexiosPlugin): Fexios {
     if (
-      typeof plugin?.name === 'string' &&
-      typeof plugin?.install === 'function'
+      typeof plugin?.name !== 'string' ||
+      typeof plugin?.install !== 'function'
     ) {
-      if (
-        this._plugins.has(plugin.name) ||
-        this._installingPlugins.includes(plugin.name)
-      ) {
-        // already installed or currently installing
-        return this
-      }
-      this._installingPlugins.push(plugin.name)
-      let fx: Fexios | void
-      try {
-        fx = plugin.install(this)
-      } catch (error) {
-        this.hooks = this.hooks.filter(
-          (hook) => getHookPlugin(hook) !== plugin.name
-        )
-        throw error
-      } finally {
-        this._installingPlugins.pop()
-      }
-      const target = fx instanceof Fexios ? fx : this
-      target._plugins.set(plugin.name, plugin)
-      return target
+      return this
     }
-    return this
+    if (
+      this._plugins.has(plugin.name) ||
+      this._installingPlugins.includes(plugin.name)
+    ) {
+      return this
+    }
+
+    this._installingPlugins.push(plugin.name)
+    let fx: Fexios | void
+    try {
+      fx = plugin.install(this)
+    } catch (error) {
+      this.hooks = this.hooks.filter(
+        (hook) => getHookPlugin(hook) !== plugin.name
+      )
+      throw error
+    } finally {
+      this._installingPlugins.pop()
+    }
+
+    const target = fx instanceof Fexios ? fx : this
+    target._plugins.set(plugin.name, plugin)
+    return target
   }
+
   uninstall(plugin: FexiosPlugin | string) {
     const name = typeof plugin === 'string' ? plugin : plugin?.name
     if (!name) return this
@@ -453,12 +356,39 @@ export class Fexios extends CallableInstance<
     return this
   }
 
-  // 版本弃子们.jpg
+  // --- Method Shortcuts & Utilities ---
+
+  mergeQueries = FexiosQueryBuilder.mergeQueries
+  mergeHeaders = FexiosHeaderBuilder.mergeHeaders
   /** @deprecated Use `mergeQueries` instead */
   readonly mergeQuery = this.mergeQueries
+
+  private createMethodShortcut<T extends Lowercase<FexiosMethods>>(method: T) {
+    const hasNoBody = Fexios.METHODS_WITHOUT_BODY.includes(
+      method as FexiosMethods
+    )
+    Reflect.defineProperty(this, method, {
+      get: () => {
+        return (
+          url: string | URL,
+          bodyOrQuery?: Record<string, any> | string | URLSearchParams,
+          options?: Partial<FexiosRequestOptions>
+        ) => {
+          const reqOptions = hasNoBody
+            ? (bodyOrQuery as Partial<FexiosRequestOptions> | undefined)
+            : { ...options, body: bodyOrQuery }
+          return this.request(url, {
+            ...reqOptions,
+            method: method as FexiosMethods,
+          })
+        }
+      },
+    })
+    return this
+  }
 }
 
-// 魔术技巧
+// Callable instance overload signatures
 export interface Fexios {
   <T = any>(
     url: string | URL,
@@ -469,7 +399,7 @@ export interface Fexios {
   ): Promise<FexiosFinalContext<T>>
 }
 
-// declare method shortcuts
+// HTTP method shortcut declarations
 export interface Fexios {
   get: FexiosRequestShortcut<'get'>
   post: FexiosRequestShortcut<'post'>

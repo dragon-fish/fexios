@@ -1,200 +1,131 @@
 import { isPlainObject } from '../utils/index.js'
 
+type HeaderInput =
+  | Record<string, unknown>
+  | Headers
+  | Map<string, unknown>
+  | ReadonlyMap<string, unknown>
+
+function entriesOf(
+  input:
+    | Record<string, unknown>
+    | Map<string, unknown>
+    | ReadonlyMap<string, unknown>
+): Iterable<[string, unknown]> {
+  return input instanceof Map ? input.entries() : Object.entries(input)
+}
+
+function appendValues(headers: Headers, key: string, value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (item != null) headers.append(key, String(item))
+    }
+  } else {
+    headers.append(key, String(value))
+  }
+}
+
 /**
- * Static utility class for building and merging HTTP Headers
+ * Static utility namespace for building and merging HTTP Headers.
  *
  * Notes:
  * - Conversions are not guaranteed to be reversible.
- * - Header names are treated case-insensitively by the `Headers` interface.
- * - Only one-level object is considered when building from a record.
+ * - Header names are treated case-insensitively by `Headers`.
+ * - Only top-level keys are considered when building from a record or Map.
  */
 export namespace FexiosHeaderBuilder {
   /**
-   * Build a Headers object from a plain record, a Map/ReadonlyMap, or an existing Headers.
-   *
-   * Rules:
-   * - Only top-level keys are considered.
-   * - Array values: append each element.
-   * - Non-primitive values: use `toString()` even if it becomes "[object Object]".
-   * - `undefined`/`null` values are ignored.
-   *
-   * @example
-   * ```ts
-   * makeHeaders({ 'x-foo': 'a', 'x-bar': ['b','c'], obj: { k: 1 } })
-   * // => Headers with: x-foo: "a"; x-bar: "b" (append) "c"; obj: "[object Object]"
-   * ```
+   * Build a fresh `Headers` from a plain object, Map/ReadonlyMap, or existing `Headers`.
+   * `null` and `undefined` values are ignored; array elements are appended.
    */
-  export const makeHeaders = (
-    input?:
-      | Record<string, unknown>
-      | Headers
-      | Map<string, unknown>
-      | ReadonlyMap<string, unknown>
-  ): Headers => {
+  export const makeHeaders = (input?: HeaderInput): Headers => {
     if (!input) return new Headers()
     if (input instanceof Headers) return new Headers(input)
-
-    const h = new Headers()
-
-    if (input instanceof Map) {
-      for (const [k, v] of input.entries()) {
-        if (v == null) continue
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (item == null) continue
-            h.append(k, String(item))
-          }
-        } else {
-          h.append(k, String(v))
-        }
-      }
-      return h
+    if (!(input instanceof Map) && !isPlainObject(input)) {
+      throw new TypeError(
+        'only plain object, Map/ReadonlyMap, or Headers is supported'
+      )
     }
 
-    if (isPlainObject(input)) {
-      for (const [k, v] of Object.entries(input)) {
-        if (v == null) continue
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (item == null) continue
-            h.append(k, String(item))
-          }
-        } else {
-          h.append(k, String(v))
-        }
-      }
-      return h
+    const headers = new Headers()
+    for (const [k, v] of entriesOf(input)) {
+      if (v != null) appendValues(headers, k, v)
     }
-
-    throw new TypeError(
-      'only plain object, Map/ReadonlyMap, or Headers is supported'
-    )
+    return headers
   }
 
   /**
-   * Convert Headers into a plain record of string arrays.
-   *
-   * Notes:
-   * - Returns `Record<string, string[]>` (values are arrays).
-   * - Multiple underlying header values may already be combined by the platform;
-   *   we do not attempt to split on commas.
-   *
-   * @example
-   * ```ts
-   * toHeaderRecord(new Headers({ 'x-foo': 'a' }))
-   * // => { 'x-foo': ['a'] }
-   * ```
+   * Convert `Headers` or a `Map` into `Record<string, string[]>`.
+   * Platform-joined `Headers` values are kept as-is without comma splitting.
    */
   export const toHeaderRecord = (
     input: Headers | Map<string, unknown> | ReadonlyMap<string, unknown>
   ): Record<string, string[]> => {
-    // Headers → values are what the runtime provides (often joined)
+    const output: Record<string, string[]> = {}
+
     if (input instanceof Headers) {
-      const out: Record<string, string[]> = {}
       input.forEach((value, key) => {
-        out[key] = out[key] ? [...out[key], value] : [value]
+        output[key] = output[key] ? [...output[key], value] : [value]
       })
-      return out
+      return output
     }
 
-    // Map / ReadonlyMap
     if (input instanceof Map) {
-      const output: Record<string, string[]> = {}
       for (const [key, raw] of input.entries()) {
         if (raw == null) continue
-        if (Array.isArray(raw)) {
-          const arr = raw.filter((v) => v != null).map((v) => String(v))
-          if (arr.length) output[key] = (output[key] ?? []).concat(arr)
-        } else {
-          const v = String(raw)
-          output[key] = output[key] ? [...output[key], v] : [v]
+        const values = Array.isArray(raw)
+          ? raw.filter((v) => v != null).map(String)
+          : [String(raw)]
+        if (values.length) {
+          output[key] = output[key] ? [...output[key], ...values] : values
         }
       }
       return output
     }
 
-    // 其余类型统一在这里报错（集中化异常）
     throw new TypeError(
-      `unsupported type transformation, got: ${Object.prototype.toString.call(
-        input
-      )}`
+      `unsupported type transformation, got: ${Object.prototype.toString.call(input)}`
     )
   }
 
   /**
-   * Merge multiple header representations into a new Headers.
+   * Merge multiple header sources left-to-right into a fresh `Headers` instance.
    *
    * Semantics:
-   * - `undefined` => no change for that key.
-   * - `null`      => remove the key.
-   * - Array value => remove the key first, then append each element.
-   * - Other value => set/overwrite the key (single value).
-   *
-   * Sources can be `Headers`, plain objects, or Map/ReadonlyMap; processing order is left-to-right.
-   * The returned `Headers` is a fresh instance; the original is not mutated.
-   *
-   * @example
-   * ```ts
-   * // Starting from existing headers
-   * const base = new Headers({ 'x-a': '1', 'x-b': '2' })
-   *
-   * // Object patch: overwrite x-b, append two values for x-c
-   * const merged = mergeHeaders(base, { 'x-b': '3', 'x-c': ['v1','v2'] })
-   *
-   * // Deletion via null
-   * const merged2 = mergeHeaders(merged, { 'x-a': null })
-   * ```
+   * - `undefined` => keep existing value
+   * - `null`      => delete key
+   * - Array       => reset key then append non-nullish items
+   * - Other       => overwrite key with single value
    */
   export const mergeHeaders = (
-    ...incomes: Array<
-      | Record<string, unknown>
-      | Headers
-      | Map<string, unknown>
-      | ReadonlyMap<string, unknown>
-      | null
-      | undefined
-    >
+    ...incomes: Array<HeaderInput | null | undefined>
   ): Headers => {
     const output = new Headers()
-
-    const mergeOneFromObject = (patch: Record<string, unknown>) => {
-      for (const [k, v] of Object.entries(patch)) {
-        if (v === undefined) continue
-        if (v === null) {
-          output.delete(k)
-          continue
-        }
-        if (Array.isArray(v)) {
-          output.delete(k)
-          for (const item of v) {
-            if (item == null) continue
-            output.append(k, String(item))
-          }
-        } else {
-          output.set(k, String(v))
-        }
-      }
-    }
 
     for (const input of incomes) {
       if (input == null) continue
 
       if (input instanceof Headers) {
-        input.forEach((value, key) => {
-          output.set(key, value)
-        })
+        input.forEach((value, key) => output.set(key, value))
         continue
       }
 
-      if (isPlainObject(input)) {
-        mergeOneFromObject(input as unknown as Record<string, unknown>)
-        continue
+      if (!(input instanceof Map) && !isPlainObject(input)) {
+        throw new TypeError(
+          `unsupported type transformation, got: ${Object.prototype.toString.call(input)}`
+        )
       }
 
-      const rec = toHeaderRecord(input as any)
-      for (const [key, arr] of Object.entries(rec)) {
-        output.delete(key)
-        for (const v of arr) output.append(key, v)
+      for (const [k, v] of entriesOf(input)) {
+        if (v === undefined) continue
+        if (v === null) {
+          output.delete(k)
+        } else if (Array.isArray(v)) {
+          output.delete(k)
+          appendValues(output, k, v)
+        } else {
+          output.set(k, String(v))
+        }
       }
     }
 

@@ -1,85 +1,110 @@
-import type { FexiosContext } from '../types.js'
+import type { Fexios } from '../fexios.js'
+import type { FexiosContext, FexiosRequestOptions } from '../types.js'
+
+const REQUEST_ALIAS_KEYS = [
+  'method',
+  'headers',
+  'query',
+  'body',
+  'baseURL',
+  'timeout',
+  'credentials',
+  'cache',
+  'mode',
+  'fetch',
+  'shouldThrow',
+  'responseType',
+  'rawRequest',
+] as const
+
+const RUNTIME_ALIAS_KEYS = ['abortController', 'customEnv'] as const
 
 /**
- * Attach v5-compatible property aliases on a FexiosContext.
- *
- * These legacy aliases proxy to ctx.request.* and ctx.runtime.* so that
- * old code reading/writing ctx.url, ctx.headers, etc. still works.
+ * Normalize request arguments and create the initial three-layer FexiosContext
+ * with v5 legacy flat aliases attached.
+ */
+export function createRequestContext(
+  app: Fexios,
+  urlOrOptions:
+    | string
+    | URL
+    | (Partial<FexiosRequestOptions> & { url: string | URL }),
+  options?: Partial<FexiosRequestOptions>
+): FexiosContext {
+  const reqInit: Partial<FexiosRequestOptions> =
+    typeof urlOrOptions === 'string' || urlOrOptions instanceof URL
+      ? { ...(options || {}), url: urlOrOptions }
+      : urlOrOptions && typeof urlOrOptions === 'object'
+        ? urlOrOptions
+        : options || {}
+
+  const { abortController, customEnv, ...requestOnly } = reqInit
+
+  const ctx: FexiosContext = {
+    get app() {
+      return app
+    },
+    request: {
+      ...requestOnly,
+      url: reqInit.url?.toString?.() ?? String(reqInit.url),
+    } as FexiosContext['request'],
+    runtime: {
+      abortController,
+      customEnv,
+    },
+    response: undefined,
+    rawResponse: undefined,
+    url: '',
+    headers: {},
+    query: {},
+  }
+
+  attachLegacyAliases(ctx)
+  return ctx
+}
+
+/**
+ * Attach v5-compatible property aliases on a FexiosContext so legacy code
+ * reading/writing `ctx.url`, `ctx.headers`, etc. delegates to `ctx.request` / `ctx.runtime`.
  */
 export function attachLegacyAliases(ctx: FexiosContext): void {
-  const req = () => ctx.request as any
-  const rt = () => ctx.runtime as any
-
-  const define = (k: string, desc: PropertyDescriptor) => {
+  const define = (key: string, desc: PropertyDescriptor) => {
     try {
-      Object.defineProperty(ctx as any, k, { configurable: true, ...desc })
+      Object.defineProperty(ctx, key, { configurable: true, ...desc })
     } catch {
-      // ignore
+      // ignore non-configurable targets
     }
   }
 
-  // request aliases
+  const req = () => ctx.request as unknown as Record<string, unknown>
+  const rt = () => ctx.runtime as unknown as Record<string, unknown>
+
+  for (const key of REQUEST_ALIAS_KEYS) {
+    define(key, {
+      get: () => req()[key],
+      set: (v) => (req()[key] = v),
+    })
+  }
+
+  for (const key of RUNTIME_ALIAS_KEYS) {
+    define(key, {
+      get: () => rt()[key],
+      set: (v) => (rt()[key] = v),
+    })
+  }
+
   define('url', {
-    get: () => req().url,
+    get: () => ctx.request.url,
     set: (v) => {
-      req().url = v?.toString?.() ?? String(v)
+      ctx.request.url = v?.toString?.() ?? String(v)
     },
   })
-  define('method', {
-    get: () => req().method,
-    set: (v) => (req().method = v),
-  })
-  define('headers', {
-    get: () => req().headers,
-    set: (v) => (req().headers = v),
-  })
-  define('query', { get: () => req().query, set: (v) => (req().query = v) })
-  define('body', { get: () => req().body, set: (v) => (req().body = v) })
-  define('baseURL', {
-    get: () => req().baseURL,
-    set: (v) => (req().baseURL = v),
-  })
-  define('timeout', {
-    get: () => req().timeout,
-    set: (v) => (req().timeout = v),
-  })
-  define('credentials', {
-    get: () => req().credentials,
-    set: (v) => (req().credentials = v),
-  })
-  define('cache', { get: () => req().cache, set: (v) => (req().cache = v) })
-  define('mode', { get: () => req().mode, set: (v) => (req().mode = v) })
-  define('fetch', { get: () => req().fetch, set: (v) => (req().fetch = v) })
-  define('shouldThrow', {
-    get: () => req().shouldThrow,
-    set: (v) => (req().shouldThrow = v),
-  })
-  define('responseType', {
-    get: () => req().responseType,
-    set: (v) => (req().responseType = v),
-  })
 
-  // runtime aliases
-  define('abortController', {
-    get: () => rt().abortController,
-    set: (v) => (rt().abortController = v),
-  })
-  define('customEnv', {
-    get: () => rt().customEnv,
-    set: (v) => (rt().customEnv = v),
-  })
-
-  // response aliases (pre-final)
-  define('rawRequest', {
-    get: () => req().rawRequest,
-    set: (v) => (req().rawRequest = v),
-  })
   define('data', {
-    get: () =>
-      (ctx as any).response ? (ctx as any).response.data : undefined,
+    get: () => ctx.response?.data,
     set: (v) => {
-      // allow legacy tests/users to mutate ctx.data in afterResponse (even though readonly in FinalContext)
-      if ((ctx as any).response) ((ctx as any).response as any).data = v
+      // Allow legacy hooks to mutate ctx.data in afterResponse
+      if (ctx.response) (ctx.response as { data: unknown }).data = v
     },
   })
 }
@@ -92,15 +117,14 @@ export function finalizeContext<T = any>(
   ctx: FexiosContext<T>,
   fallbackURL: string
 ): void {
-  const response: any = (ctx as any).response
-  const rawResponse: any = response?.rawResponse ?? (ctx as any).rawResponse
-  const req: any = ctx.request as any
+  const response = ctx.response!
+  const rawResponse = response?.rawResponse ?? ctx.rawResponse!
 
-  Object.defineProperties(ctx as any, {
+  Object.defineProperties(ctx, {
     url: { get: () => rawResponse?.url || fallbackURL },
-    data: { get: () => response!.data },
-    headers: { get: () => rawResponse!.headers },
-    responseType: { get: () => response!.responseType },
-    rawRequest: { get: () => req.rawRequest },
+    data: { get: () => response.data },
+    headers: { get: () => rawResponse.headers },
+    responseType: { get: () => response.responseType },
+    rawRequest: { get: () => ctx.request.rawRequest },
   })
 }

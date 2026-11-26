@@ -61,12 +61,12 @@ Legacy v5 flat aliases (`ctx.url`, `ctx.headers`, etc.) exist on FexiosContext a
 
 ### Key Source Files
 
-- `src/fexios.ts` — Main class: thin orchestration shell (~450 lines), delegates to internals
+- `src/fexios.ts` — Main class: thin orchestration shell, delegates to internals
 - `src/internals/cancellation.ts` — Per-request abort isolation and timeout race management
-- `src/internals/context.ts` — Legacy alias attachment and context finalization
-- `src/internals/hooks.ts` — Hook execution engine, short-circuit resolution, duck-type checks
+- `src/internals/context.ts` — Request context creation, legacy alias attachment, and finalization
+- `src/internals/hooks.ts` — Hook invocation, outcome classification, and short-circuit resolution
 - `src/internals/plugins.ts` — Plugin hook ownership tagging and hook merging for `extends()`
-- `src/internals/request-helpers.ts` — URL resolution, body transform, query merge, defaults application
+- `src/internals/request-helpers.ts` — Defaults preparation, body transform, URL/Request building, HTTP validation
 - `src/types.ts` — All type definitions and interfaces
 - `src/models/response.ts` — `FexiosResponse` wrapper with auto-parsed body
 - `src/models/errors.ts` — Error classes and error code enum

@@ -2,6 +2,8 @@ import type { FexiosHookStore, FexiosPlugin } from '../types.js'
 
 const HOOK_PLUGIN_SYMBOL = Symbol('FEXIOS_HOOK_PLUGIN')
 
+type TaggedHookStore = FexiosHookStore & { [HOOK_PLUGIN_SYMBOL]?: string }
+
 /**
  * Tag a hook store entry with the name of the plugin that registered it.
  */
@@ -9,14 +11,14 @@ export function setHookPlugin(
   entry: FexiosHookStore,
   pluginName: string
 ): void {
-  ;(entry as any)[HOOK_PLUGIN_SYMBOL] = pluginName
+  ;(entry as TaggedHookStore)[HOOK_PLUGIN_SYMBOL] = pluginName
 }
 
 /**
  * Read the plugin name associated with a hook store entry, if any.
  */
 export function getHookPlugin(entry: FexiosHookStore): string | undefined {
-  return (entry as any)[HOOK_PLUGIN_SYMBOL]
+  return (entry as TaggedHookStore)[HOOK_PLUGIN_SYMBOL]
 }
 
 /**
