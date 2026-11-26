@@ -18,6 +18,33 @@ export interface CookieJarItem {
 }
 
 /**
+ * JSON-serialized form of `CookieJarItem` returned by `CookieJar#toJSON()`.
+ */
+export interface SerializedCookieJarItem
+  extends Omit<CookieJarItem, 'expires' | '_createdAt'> {
+  expires?: string
+  _createdAt?: string
+}
+
+/**
+ * Input accepted by `CookieJar` constructor, `importCookies()`, and `CookieJar.fromJSON()`.
+ */
+export type CookieJarImportItem = Omit<
+  CookieJarItem,
+  'expires' | '_createdAt'
+> & {
+  expires?: Date | string
+  _createdAt?: Date | string
+}
+
+function toValidDate(value: Date | string | undefined): Date | undefined {
+  if (value === undefined) return undefined
+  const date =
+    value instanceof Date ? new Date(value.getTime()) : new Date(value)
+  return Number.isNaN(date.getTime()) ? undefined : date
+}
+
+/**
  * Cookie Jar
  *
  * @author dragon-fish <dragon-fish@qq.com>
@@ -26,26 +53,134 @@ export interface CookieJarItem {
 export class CookieJar {
   private cookies: Map<string, CookieJarItem> = new Map()
 
+  constructor(
+    initialCookies?: Iterable<CookieJarImportItem>,
+    defaultDomain?: string,
+    defaultPath?: string
+  ) {
+    if (initialCookies) {
+      this.importCookies(initialCookies, defaultDomain, defaultPath)
+    }
+  }
+
+  /**
+   * Restore a CookieJar from a JSON string or array of serialized cookie items.
+   */
+  static fromJSON(
+    data: string | Iterable<CookieJarImportItem>,
+    defaultDomain?: string,
+    defaultPath?: string
+  ): CookieJar {
+    const parsed = typeof data === 'string' ? JSON.parse(data) : data
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof (parsed as Iterable<unknown>)[Symbol.iterator] !== 'function'
+    ) {
+      throw new TypeError(
+        'CookieJar.fromJSON expects a JSON array or iterable of cookie items'
+      )
+    }
+    return new CookieJar(
+      parsed as Iterable<CookieJarImportItem>,
+      defaultDomain,
+      defaultPath
+    )
+  }
+
   /**
    * Set a cookie
    */
-  setCookie(cookie: CookieJarItem, domain?: string, path?: string): void {
+  setCookie(
+    cookie: CookieJarItem | CookieJarImportItem,
+    domain?: string,
+    path?: string
+  ): void {
     const effectiveDomain = cookie.domain ?? domain
     const effectivePath = cookie.path ?? path ?? '/'
     const hostOnly = cookie.domain === undefined && domain !== undefined
 
     const key = this.getCookieKey(cookie.name, effectiveDomain, effectivePath)
+    const expires = toValidDate(cookie.expires)
+    const existingCreatedAt = toValidDate(cookie._createdAt)
 
-    // Set creation time if maxAge is provided
-    const cookieWithTime = {
+    // Preserve explicit _createdAt when restoring serialized cookies; otherwise stamp now for maxAge
+    const cookieWithTime: CookieJarItem = {
       ...cookie,
       domain: effectiveDomain,
       path: effectivePath,
+      expires,
       _hostOnly: cookie._hostOnly ?? hostOnly,
-      _createdAt: cookie.maxAge !== undefined ? new Date() : cookie._createdAt,
+      _createdAt:
+        existingCreatedAt ??
+        (cookie.maxAge !== undefined ? new Date() : undefined),
     }
 
     this.cookies.set(key, cookieWithTime)
+  }
+
+  /**
+   * Export non-expired cookies into a JSON-serializable array (`JSON.stringify(jar)` ready).
+   */
+  toJSON(): SerializedCookieJarItem[] {
+    return this.getCookies().map((cookie) => {
+      const item: SerializedCookieJarItem = {
+        ...cookie,
+        expires: cookie.expires?.toISOString(),
+        _createdAt: cookie._createdAt?.toISOString(),
+      }
+      if (item.expires === undefined) delete item.expires
+      if (item._createdAt === undefined) delete item._createdAt
+      return item
+    })
+  }
+
+  /**
+   * Import cookies from serialized/plain items, restoring `Date` fields and skipping expired items.
+   */
+  importCookies(
+    cookies: Iterable<CookieJarImportItem>,
+    defaultDomain?: string,
+    defaultPath?: string
+  ): this {
+    for (const raw of cookies) {
+      if (!raw || typeof raw.name !== 'string' || !raw.name) continue
+      const expires = toValidDate(raw.expires)
+      const createdAt = toValidDate(raw._createdAt)
+      const normalized: CookieJarItem = {
+        ...raw,
+        value: raw.value == null ? '' : String(raw.value),
+        expires,
+        _createdAt: createdAt,
+      }
+      if (this.isCookieExpired(normalized)) continue
+      this.setCookie(normalized, defaultDomain, defaultPath)
+    }
+    return this
+  }
+
+  /**
+   * Parse a raw HTTP `Cookie` request header string (e.g. `"a=1; b=2"`) and store as host-only cookies.
+   */
+  parseCookieHeader(
+    cookieHeader: string,
+    domain?: string,
+    path = '/'
+  ): this {
+    const cleaned = cookieHeader.trim().replace(/^cookie\s*:\s*/i, '')
+    if (!cleaned) return this
+
+    for (const segment of cleaned.split(';')) {
+      const trimmed = segment.trim()
+      if (!trimmed) continue
+      const eq = trimmed.indexOf('=')
+      if (eq <= 0) continue
+      const name = trimmed.slice(0, eq).trim()
+      const value = trimmed.slice(eq + 1).trim()
+      if (!name) continue
+      this.setCookie({ name, value }, domain, path)
+    }
+    return this
   }
 
   /**
@@ -116,7 +251,6 @@ export class CookieJar {
    */
   cleanExpiredCookies(): number {
     let cleanedCount = 0
-    const now = new Date()
 
     for (const [key, cookie] of this.cookies.entries()) {
       if (this.isCookieExpired(cookie)) {

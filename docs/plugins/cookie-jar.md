@@ -46,8 +46,24 @@ Common methods:
 - `cookieJar.getCookie(name, domain?, path?)`
 - `cookieJar.getCookies(domain?, path?)`
 - `cookieJar.getCookieHeader(domain?, path?)`
+- `cookieJar.toJSON()` / `CookieJar.fromJSON(data, defaultDomain?, defaultPath?)`
+- `cookieJar.importCookies(cookies, defaultDomain?, defaultPath?)`
+- `cookieJar.parseCookieHeader(cookieHeader, domain?, path?)`
 - `cookieJar.clear()`
 - `cookieJar.cleanExpiredCookies()`
+
+## Persistence (Serialize / Restore)
+
+```ts
+// Export non-expired cookies as JSON
+const serialized = JSON.stringify(fx.cookieJar)
+
+// Restore into a new CookieJar (or an existing jar via importCookies)
+fx.cookieJar = CookieJar.fromJSON(serialized)
+
+// Or import a raw Cookie request header string
+fx.cookieJar.parseCookieHeader('session=abc; user=demo', 'example.com')
+```
 
 ## Notes
 

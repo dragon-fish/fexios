@@ -315,4 +315,98 @@ describe('CookieJar', () => {
     expect(cookieMatches).toHaveLength(1)
     expect(cookieMatches![0]).toBe('testCookie=secondValue')
   })
+
+  it('should serialize to JSON and restore via CookieJar.fromJSON preserving dates and hostOnly', () => {
+    const future = new Date(Date.now() + 60_000)
+    const past = new Date(Date.now() - 60_000)
+    const createdAt = new Date(Date.now() - 5_000)
+
+    cookieJar.setCookie(
+      { name: 'hostOnly', value: 'v1', expires: future, httpOnly: true },
+      'zh.wikipedia.org',
+      '/'
+    )
+    cookieJar.setCookie({
+      name: 'subDomain',
+      value: 'v2',
+      domain: '.wikipedia.org',
+      path: '/w',
+      maxAge: 120,
+      _createdAt: createdAt,
+    })
+    cookieJar.setCookie({
+      name: 'expired',
+      value: 'gone',
+      domain: 'zh.wikipedia.org',
+      path: '/',
+      expires: past,
+    })
+
+    const json = JSON.stringify(cookieJar)
+    const serialized = JSON.parse(json)
+    expect(serialized).toHaveLength(2)
+    expect(serialized.find((c: any) => c.name === 'expired')).toBeUndefined()
+    expect(typeof serialized[0].expires).toBe('string')
+
+    const restored = CookieJar.fromJSON(json)
+    const c1 = restored.getCookie('hostOnly', 'zh.wikipedia.org', '/')
+    expect(c1?.value).toBe('v1')
+    expect(c1?.expires).toBeInstanceOf(Date)
+    expect(c1?.expires?.getTime()).toBe(future.getTime())
+    expect(c1?._hostOnly).toBe(true)
+    // Host-only cookie must NOT match sibling subdomain
+    expect(
+      restored.getCookie('hostOnly', 'en.wikipedia.org', '/')
+    ).toBeUndefined()
+
+    const c2 = restored.getCookie('subDomain', 'en.wikipedia.org', '/w/api.php')
+    expect(c2?.value).toBe('v2')
+    expect(c2?._createdAt).toBeInstanceOf(Date)
+    expect(c2?._createdAt?.getTime()).toBe(createdAt.getTime())
+  })
+
+  it('should skip expired cookies on importCookies and preserve maxAge expiration clock', () => {
+    const oldCreatedAt = new Date(Date.now() - 10_000).toISOString()
+    const jar = CookieJar.fromJSON([
+      {
+        name: 'expiredMaxAge',
+        value: 'old',
+        domain: 'example.org',
+        path: '/',
+        maxAge: 5,
+        _createdAt: oldCreatedAt,
+      },
+      {
+        name: 'validNoDomain',
+        value: 'ok',
+      },
+    ], 'example.org')
+
+    expect(jar.getCookie('expiredMaxAge', 'example.org', '/')).toBeUndefined()
+    expect(jar.getCookie('validNoDomain', 'example.org', '/')?.value).toBe('ok')
+    expect(jar.getCookie('validNoDomain', 'sub.example.org', '/')).toBeUndefined()
+  })
+
+  it('should parse raw Cookie request header strings via parseCookieHeader', () => {
+    cookieJar.parseCookieHeader(
+      'Cookie: session=abc=def==; user=Bot; empty=; malformed',
+      'zh.wikipedia.org'
+    )
+
+    expect(
+      cookieJar.getCookie('session', 'zh.wikipedia.org', '/')?.value
+    ).toBe('abc=def==')
+    expect(cookieJar.getCookie('user', 'zh.wikipedia.org', '/')?.value).toBe(
+      'Bot'
+    )
+    expect(cookieJar.getCookie('empty', 'zh.wikipedia.org', '/')?.value).toBe(
+      ''
+    )
+    expect(cookieJar.getCookies('zh.wikipedia.org', '/')).toHaveLength(3)
+    expect(cookieJar.getCookie('session', 'en.wikipedia.org', '/')).toBeUndefined()
+  })
+
+  it('should throw TypeError when CookieJar.fromJSON receives non-iterable data', () => {
+    expect(() => CookieJar.fromJSON('{"not":"array"}')).toThrow(TypeError)
+  })
 })
