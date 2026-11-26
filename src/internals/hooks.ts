@@ -41,7 +41,8 @@ export async function resolveShortCircuit(
   event: FexiosLifecycleEvents,
   emitFn: (event: FexiosLifecycleEvents, ctx: any) => Promise<any>,
   finalSymbol: symbol,
-  baseConfigs: FexiosConfigs
+  baseConfigs: FexiosConfigs,
+  deferAfterResponse = false
 ): Promise<any> {
   const finalCtx: any = ctx
   let response: FexiosResponse<any>
@@ -77,6 +78,10 @@ export async function resolveShortCircuit(
     }
   }
 
+  if (deferAfterResponse && event !== 'afterResponse') {
+    return finalCtx
+  }
+
   finalizeContext(finalCtx, response.rawResponse?.url || '')
 
   if (event !== 'afterResponse') {
@@ -103,7 +108,10 @@ export async function executeHooks<
   finalSymbol: symbol,
   baseConfigs: FexiosConfigs,
   emitFn: (event: FexiosLifecycleEvents, ctx: any, opts?: any) => Promise<any>,
-  opts: { shouldHandleShortCircuitResponse?: boolean } = {
+  opts: {
+    shouldHandleShortCircuitResponse?: boolean
+    deferAfterResponse?: boolean
+  } = {
     shouldHandleShortCircuitResponse: true,
   }
 ): Promise<C> {
@@ -157,12 +165,28 @@ export async function executeHooks<
 
     // Allow hook to return a parsed FexiosResponse directly
     if (result instanceof FexiosResponse) {
-      return resolveShortCircuit(ctx, result, event, emitFn, finalSymbol, baseConfigs)
+      return resolveShortCircuit(
+        ctx,
+        result,
+        event,
+        emitFn,
+        finalSymbol,
+        baseConfigs,
+        opts.deferAfterResponse
+      )
     }
 
     if (result instanceof Response) {
       if (opts.shouldHandleShortCircuitResponse !== false) {
-        return resolveShortCircuit(ctx, result, event, emitFn, finalSymbol, baseConfigs)
+        return resolveShortCircuit(
+          ctx,
+          result,
+          event,
+          emitFn,
+          finalSymbol,
+          baseConfigs,
+          opts.deferAfterResponse
+        )
       }
       ;(ctx as any).rawResponse = result
     } else {

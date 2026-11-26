@@ -26,7 +26,7 @@ export type Autocomplete<T> =
 
 export interface FexiosConfigs {
   baseURL: string | URL
-  /** Milliseconds from fetch through response body decoding. Defaults to 0 (disabled). */
+  /** Milliseconds from fetch through response body decoding. Non-positive values disable timeout (default: 0). */
   timeout: number
   /**
    * Query parameters, its value can be:

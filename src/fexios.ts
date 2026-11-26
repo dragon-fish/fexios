@@ -22,6 +22,7 @@ import {
   FexiosQueryBuilder,
 } from './models/index.js'
 import { deepMerge, CallableInstance } from './utils/index.js'
+import { createRequestCancellation } from './internals/cancellation.js'
 import { attachLegacyAliases, finalizeContext } from './internals/context.js'
 import { executeHooks } from './internals/hooks.js'
 import {
@@ -184,11 +185,7 @@ export class Fexios extends CallableInstance<
     if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
 
     // build Request
-    const requestController = globalThis.AbortController
-      ? new AbortController()
-      : undefined
-    const callerSignal = ctx.runtime.abortController?.signal
-
+    const cancellation = createRequestCancellation()
     const finalURLForRequest = buildFinalURL(ctx, this.baseConfigs)
 
     const rawRequest = new Request(finalURLForRequest, {
@@ -202,7 +199,7 @@ export class Fexios extends CallableInstance<
         headerAutoPatch
       ),
       body: (ctx.request as any).body as any,
-      signal: callerSignal ?? requestController?.signal,
+      signal: cancellation.signal,
     })
     ctx.request.rawRequest = rawRequest
 
@@ -234,91 +231,38 @@ export class Fexios extends CallableInstance<
       )
     }
 
-    let request = ctx.request.rawRequest!
-    const cancellationSources = new Set<AbortSignal>()
-    if (callerSignal) cancellationSources.add(callerSignal)
-    // A hook can replace the Request with one that carries its own signal.
-    if (request !== rawRequest) cancellationSources.add(request.signal)
-    if (requestController && (callerSignal || request !== rawRequest)) {
-      request = new Request(request, { signal: requestController.signal })
-      ctx.request.rawRequest = request
-    }
-
-    let cancellationError: FexiosError | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const unsubscribe: (() => void)[] = []
-    const cancellation = new Promise<never>((_, reject) => {
-      const cancel = (error: FexiosError) => {
-        if (cancellationError) return
-        cancellationError = error
-        reject(error)
-        requestController?.abort(error)
-      }
-
-      for (const signal of cancellationSources) {
-        const onAbort = () =>
-          cancel(
-            new FexiosError(FexiosErrorCodes.ABORTED, 'Request aborted', ctx, {
-              cause: signal.reason,
-            })
-          )
-        if (signal.aborted) {
-          onAbort()
-          return
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
-        unsubscribe.push(() => signal.removeEventListener('abort', onAbort))
-      }
-
-      if (timeout > 0) {
-        timer = setTimeout(() => {
-          cancel(
-            new FexiosError(
-              FexiosErrorCodes.TIMEOUT,
-              `Request timed out after ${timeout}ms`,
+    await cancellation.run(
+      { ctx, initialRequest: rawRequest, timeout },
+      async (request, guard) => {
+        const fetch: FetchLike =
+          ctx.request.fetch || this.baseConfigs.fetch || globalThis.fetch
+        const rawResponse = await guard(
+          fetch(request).catch((error: Error) => {
+            throw new FexiosError(
+              FexiosErrorCodes.NETWORK_ERROR,
+              error.message,
               ctx
             )
-          )
-        }, timeout)
-      }
-    })
-
-    const fetchAndDecode = async () => {
-      if (cancellationError) throw cancellationError
-      const fetch: FetchLike =
-        ctx.request.fetch || this.baseConfigs.fetch || globalThis.fetch
-      const rawResponse = await fetch(request).catch((error: Error) => {
-        if (cancellationError) throw cancellationError
-        throw new FexiosError(
-          FexiosErrorCodes.NETWORK_ERROR,
-          error.message,
-          ctx
+          })
         )
-      })
 
-      if (cancellationError) throw cancellationError
-      ctx.rawResponse = rawResponse
-      await this.emit('afterRawResponse', ctx)
-      if (cancellationError) throw cancellationError
-      if ((ctx as any)[Fexios.FINAL_SYMBOL]) return
+        ctx.rawResponse = rawResponse
+        ctx = await guard(
+          this.emit('afterRawResponse', ctx, { deferAfterResponse: true })
+        )
+        if ((ctx as any)[Fexios.FINAL_SYMBOL] || ctx.response) return
 
-      const response = await createFexiosResponse(
-        rawResponse,
-        ctx.request.responseType,
-        shouldThrow
-      )
-      if (cancellationError) throw cancellationError
-      ctx.response = response
-      ctx.rawResponse = response.rawResponse
-    }
-
-    try {
-      // Custom fetch functions and response streams may ignore the request signal.
-      await Promise.race([cancellation, fetchAndDecode()])
-    } finally {
-      clearTimeout(timer)
-      unsubscribe.forEach((remove) => remove())
-    }
+        const response = await guard(
+          createFexiosResponse(
+            rawResponse,
+            ctx.request.responseType,
+            shouldThrow
+          )
+        )
+        ctx.response = response
+        ctx.rawResponse = response.rawResponse
+      }
+    )
     if ((ctx as any)[Fexios.FINAL_SYMBOL]) return ctx as any
 
     finalizeContext(ctx, finalURLForRequest)
@@ -331,7 +275,10 @@ export class Fexios extends CallableInstance<
   async emit<E extends FexiosLifecycleEvents, C = FexiosLifecycleEventMap[E]>(
     event: E,
     ctx: C,
-    opts: { shouldHandleShortCircuitResponse?: boolean } = {
+    opts: {
+      shouldHandleShortCircuitResponse?: boolean
+      deferAfterResponse?: boolean
+    } = {
       shouldHandleShortCircuitResponse: true,
     }
   ): Promise<C> {
