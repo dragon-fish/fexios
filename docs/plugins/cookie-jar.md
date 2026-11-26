@@ -52,6 +52,7 @@ Common methods:
 ## Notes
 
 - **In-memory only**: cookies are stored in memory; persistence is up to your app.
+- **Instance isolation on `extends()`**: calling `parent.extends(...)` reinstalls plugins on the child instance, so `child.cookieJar` starts as a fresh, isolated `CookieJar` by default. If you want `child` and `parent` to share the same cookies, assign `child.cookieJar = parent.cookieJar` explicitly.
 - **Multiple Set-Cookie headers**:
   - If the runtime supports `headers.getSetCookie()` (e.g. undici), the plugin will read all values.
   - Otherwise it falls back to `headers.get('set-cookie')`, which may not preserve multiple cookies in some environments.

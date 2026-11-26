@@ -26,6 +26,11 @@ import { createRequestCancellation } from './internals/cancellation.js'
 import { attachLegacyAliases, finalizeContext } from './internals/context.js'
 import { executeHooks } from './internals/hooks.js'
 import {
+  getHookPlugin,
+  mergeExtendedHooks,
+  setHookPlugin,
+} from './internals/plugins.js'
+import {
   applyDefaults,
   transformBody,
   buildFinalURL,
@@ -305,10 +310,16 @@ export class Fexios extends CallableInstance<
         `Hook should be a function, but got "${typeof action}"`
       )
     }
-    this.hooks[prepend ? 'unshift' : 'push']({
+    const entry: FexiosHookStore = {
       event,
       action: action as FexiosHook,
-    })
+    }
+    const currentPlugin =
+      this._installingPlugins[this._installingPlugins.length - 1]
+    if (currentPlugin) {
+      setHookPlugin(entry, currentPlugin)
+    }
+    this.hooks[prepend ? 'unshift' : 'push'](entry)
     return this
   }
 
@@ -378,15 +389,18 @@ export class Fexios extends CallableInstance<
     return this
   }
 
-  extends(configs: Partial<FexiosConfigs>) {
-    const fexios = new Fexios(deepMerge(this.baseConfigs, configs))
-    // clone hooks
-    fexios.hooks = [...this.hooks]
-    // clone and reinstall plugins
-    fexios._plugins = new Map(this._plugins)
-    fexios._plugins.forEach(async (plugin) => {
-      await fexios.plugin(plugin)
-    })
+  extends(configs: Partial<FexiosConfigs> = {}) {
+    let fexios = new Fexios(deepMerge(this.baseConfigs, configs))
+    // Reinstall plugins synchronously on the fresh instance
+    for (const plugin of this._plugins.values()) {
+      fexios = fexios.plugin(plugin)
+    }
+    // Clone non-plugin hooks and preserve relative order with reinstalled plugin hooks
+    fexios.hooks = mergeExtendedHooks(
+      this.hooks,
+      fexios.hooks,
+      fexios._plugins
+    )
     return fexios
   }
 
@@ -396,31 +410,46 @@ export class Fexios extends CallableInstance<
   }
 
   private _plugins = new Map<string, FexiosPlugin>()
+  private _installingPlugins: string[] = []
   plugin(plugin: FexiosPlugin): Fexios {
     if (
       typeof plugin?.name === 'string' &&
       typeof plugin?.install === 'function'
     ) {
-      if (this._plugins.has(plugin.name)) {
-        // already installed
+      if (
+        this._plugins.has(plugin.name) ||
+        this._installingPlugins.includes(plugin.name)
+      ) {
+        // already installed or currently installing
         return this
       }
-      const fx = plugin.install(this)
-      this._plugins.set(plugin.name, plugin)
-      if (fx instanceof Fexios) {
-        return fx
+      this._installingPlugins.push(plugin.name)
+      let fx: Fexios | void
+      try {
+        fx = plugin.install(this)
+      } catch (error) {
+        this.hooks = this.hooks.filter(
+          (hook) => getHookPlugin(hook) !== plugin.name
+        )
+        throw error
+      } finally {
+        this._installingPlugins.pop()
       }
+      const target = fx instanceof Fexios ? fx : this
+      target._plugins.set(plugin.name, plugin)
+      return target
     }
     return this
   }
   uninstall(plugin: FexiosPlugin | string) {
-    if (typeof plugin === 'string') {
-      plugin = this._plugins.get(plugin)!
-    }
-    if (plugin) {
-      plugin?.uninstall?.(this)
-      this._plugins.delete(plugin.name)
-    }
+    const name = typeof plugin === 'string' ? plugin : plugin?.name
+    if (!name) return this
+    const installed = this._plugins.get(name)
+    if (!installed) return this
+
+    installed.uninstall?.(this)
+    this._plugins.delete(name)
+    this.hooks = this.hooks.filter((hook) => getHookPlugin(hook) !== name)
     return this
   }
 
