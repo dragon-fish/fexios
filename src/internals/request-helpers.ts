@@ -1,9 +1,37 @@
-import type { FexiosConfigs, FexiosContext, FexiosMethods } from '../types.js'
+import type {
+  FexiosConfigs,
+  FexiosContext,
+  FexiosMethods,
+  FexiosRequestContext,
+} from '../types.js'
 import { FexiosError, FexiosErrorCodes } from '../models/errors.js'
 import { FexiosHeaderBuilder } from '../models/header-builder.js'
 import { FexiosQueryBuilder } from '../models/query-builder.js'
 import { deepMerge } from '../utils/deep-merge.js'
 import { isPlainObject } from '../utils/isPlainObject.js'
+
+/** Scalar options a request inherits from `baseConfigs` when it leaves them unset. */
+export type FexiosInheritableOption =
+  | 'timeout'
+  | 'credentials'
+  | 'cache'
+  | 'mode'
+  | 'shouldThrow'
+  | 'responseType'
+  | 'fetch'
+
+/**
+ * Effective value of a scalar option: the request value, else the instance
+ * `baseConfigs` value. Every core read of these options MUST go through here —
+ * reading `ctx.request[key]` directly silently drops instance-level configs.
+ */
+export function resolveRequestOption<K extends FexiosInheritableOption>(
+  request: Partial<FexiosRequestContext> | undefined,
+  baseConfigs: Partial<FexiosConfigs>,
+  key: K
+): FexiosConfigs[K] {
+  return (request?.[key] ?? baseConfigs[key]) as FexiosConfigs[K]
+}
 
 /** Resolve the effective absolute base URL for a request. */
 function resolveBaseURL(
@@ -162,9 +190,9 @@ export function buildRawRequest(
   const req = ctx.request
   return new Request(finalURL, {
     method: req.method || 'GET',
-    credentials: req.credentials,
-    cache: req.cache,
-    mode: req.mode,
+    credentials: resolveRequestOption(req, baseConfigs, 'credentials'),
+    cache: resolveRequestOption(req, baseConfigs, 'cache'),
+    mode: resolveRequestOption(req, baseConfigs, 'mode'),
     headers: FexiosHeaderBuilder.mergeHeaders(
       baseConfigs.headers,
       req.headers || {},

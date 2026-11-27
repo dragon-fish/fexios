@@ -42,6 +42,7 @@ import {
   buildFinalURL,
   buildRawRequest,
   prepareRequest,
+  resolveRequestOption,
   transformBody,
 } from './internals/request-helpers.js'
 
@@ -175,14 +176,16 @@ export class Fexios extends CallableInstance<
     initialRequest: Request,
     cancellation: RequestCancellation
   ): Promise<FexiosContext> {
-    const timeout = ctx.request.timeout ?? this.baseConfigs.timeout ?? 60 * 1000
-    const shouldThrow = ctx.request.shouldThrow ?? this.baseConfigs.shouldThrow
+    const base = this.baseConfigs
+    const timeout =
+      resolveRequestOption(ctx.request, base, 'timeout') ?? 60 * 1000
+    const shouldThrow = resolveRequestOption(ctx.request, base, 'shouldThrow')
 
     await cancellation.run(
       { ctx, initialRequest, timeout },
       async (request, guard) => {
         const fetchFn: FetchLike =
-          ctx.request.fetch || this.baseConfigs.fetch || globalThis.fetch
+          resolveRequestOption(ctx.request, base, 'fetch') || globalThis.fetch
 
         const rawResponse = await guard(
           fetchFn(request).catch((error: Error) => {
@@ -203,7 +206,8 @@ export class Fexios extends CallableInstance<
         const response = await guard(
           createFexiosResponse(
             rawResponse,
-            ctx.request.responseType,
+            // Read after afterRawResponse: hooks may still change it
+            resolveRequestOption(ctx.request, base, 'responseType'),
             shouldThrow
           )
         )

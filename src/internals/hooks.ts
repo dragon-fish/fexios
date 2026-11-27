@@ -13,6 +13,7 @@ import {
   FexiosResponse,
 } from '../models/index.js'
 import { finalizeContext } from './context.js'
+import { resolveRequestOption } from './request-helpers.js'
 
 const FINAL_SYMBOL = Symbol('FEXIOS_FINAL_CONTEXT')
 
@@ -153,8 +154,8 @@ async function resolveShortCircuitResponse(
       ? responseOrRaw
       : await createFexiosResponse(
           responseOrRaw,
-          ctx.request?.responseType,
-          ctx.request?.shouldThrow ?? baseConfigs.shouldThrow
+          resolveRequestOption(ctx.request, baseConfigs, 'responseType'),
+          resolveRequestOption(ctx.request, baseConfigs, 'shouldThrow')
         )
 
   ctx.response = response
